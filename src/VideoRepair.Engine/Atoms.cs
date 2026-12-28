@@ -57,7 +57,7 @@ internal sealed partial class Engine
             // The next clip is matched against the reference from its beginning.
             _videoCount = _gapIndex = _pocCounter = _pocAgreed = 0;
             _pocValid = false;
-            _firstPocIndex = -1;
+            _hevcRestart = true;
         }
     }
 

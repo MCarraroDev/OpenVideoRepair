@@ -3,7 +3,7 @@ using System.Text;
 
 namespace VideoRepair.Engine;
 
-internal readonly record struct OutSample(long Ofs, uint Size, uint Duration, int Ctts);
+internal readonly record struct OutSample(long Ofs, uint Size, uint Duration, int Ctts, bool Sync);
 
 internal sealed class OutTrack
 {
@@ -93,9 +93,9 @@ internal sealed class Mp4StreamWriter : IDisposable
     public void Append(ReadOnlySpan<byte> data) => _f.Write(data);
 
     /// <summary>Registers the last <paramref name="size"/> appended bytes as one sample.</summary>
-    public void EndSample(OutTrack track, uint size, uint duration, int ctts)
+    public void EndSample(OutTrack track, uint size, uint duration, int ctts, bool sync = true)
     {
-        track.Samples.Add(new OutSample(_pos, size, duration, ctts));
+        track.Samples.Add(new OutSample(_pos, size, duration, ctts, sync));
         _pos += size;
     }
 
@@ -132,10 +132,27 @@ internal sealed class Mp4StreamWriter : IDisposable
 
     private long ToMovieTime(long mediaDuration, OutTrack t) => (long)Math.Round((double)mediaDuration * _timescale / t.Timescale);
 
+    /// <summary>
+    /// Duration of the track on the presentation timeline. Holes left by lost pictures make it longer than the sum of
+    /// the sample durations, and an edit list of only that length would hide the last pictures.
+    /// </summary>
+    private static long Presentation(OutTrack t)
+    {
+        long time = 0, end = 0;
+        foreach (var (s, duration) in t.Samples.Zip(Durations(t).SelectMany(r => Enumerable.Repeat(r.Value, (int)r.Count))))
+        {
+            end = Math.Max(end, time + s.Ctts + duration);
+            time += duration;
+        }
+        return Math.Max(time, end - Math.Max(0, t.Samples.Count > 0 ? t.Samples[0].Ctts : 0));
+    }
+
+    private static List<(uint Count, uint Value)> Durations(OutTrack t) => t.Stts ?? Runs(t.Samples, s => s.Duration);
+
     private ReadOnlySpan<byte> BuildMoov()
     {
         var w = new BoxWriter();
-        var durations = _tracks.Select(t => (t.IsVideo, Dur: ToMovieTime(Total(Runs(t.Samples, s => s.Duration)), t))).ToList();
+        var durations = _tracks.Select(t => (t.IsVideo, Dur: ToMovieTime(Presentation(t), t))).ToList();
         int v = durations.FindIndex(d => d.IsVideo);
 
         int moov = w.Begin("moov"u8);
@@ -166,8 +183,8 @@ internal sealed class Mp4StreamWriter : IDisposable
             else chunks.Add((s.Ofs, 1));
             prevEnd = s.Ofs + s.Size;
         }
-        var stts = t.Stts ?? Runs(t.Samples, s => s.Duration);
-        long mediaDur = Total(stts), movieDur = ToMovieTime(mediaDur, t);
+        var stts = Durations(t);
+        long mediaDur = Total(stts), movieDur = ToMovieTime(Presentation(t), t);
 
         int trak = w.Begin("trak"u8);
 
@@ -225,6 +242,16 @@ internal sealed class Mp4StreamWriter : IDisposable
         WriteStsd(w, t);
         WritePairs(w, "stts"u8, stts);
         if (t.IsVideo) WritePairs(w, "ctts"u8, Runs(t.Samples, s => (uint)s.Ctts));
+
+        if (t.IsVideo && t.Samples.Exists(s => !s.Sync))
+        {
+            // The first sample always counts: without a sync sample to start from, players skip ahead to the next one.
+            var sync = Enumerable.Range(0, t.Samples.Count).Where(i => i == 0 || t.Samples[i].Sync).ToList();
+            b = w.BeginFull("stss"u8);
+            w.U32(sync.Count);
+            foreach (int i in sync) w.U32(i + 1);
+            w.End(b);
+        }
 
         var stsc = new List<(int First, uint Count)>();
         for (int i = 0; i < chunks.Count; i++)

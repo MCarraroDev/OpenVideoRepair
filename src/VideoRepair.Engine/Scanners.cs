@@ -10,7 +10,6 @@ internal sealed partial class Engine
     private static readonly SearchValues<byte> ZeroByteSearch = SearchValues.Create(new byte[] { 0 });
 
     private static ReadOnlySpan<byte> CrmMagic => [0xFF, 0x11, 0x00, 0x10];
-    private static ReadOnlySpan<byte> PictureStart => [0, 0, 1, 0];
 
     private readonly record struct Nal(long Pos, long End, int Type, bool IsVcl, bool NewPicture, H264Slice Slice);
 
@@ -29,8 +28,6 @@ internal sealed partial class Engine
     // HEVC picture order state
     private HevcSps? _hevcSps;
     private readonly List<HevcPps> _hevcPps = [];
-    private long _prevTid0Poc, _firstPoc;
-    private int _firstPocIndex = -1; // sample index of the picture where the POC count started, -1 before any picture
 
     private void Scan()
     {
@@ -183,6 +180,7 @@ internal sealed partial class Engine
         log.Log(Level.Debug, "HEVC scan start");
         LoadHevcParameterSets();
         ScanNalRuns(hevc: true);
+        ApplyHevcOrder();
         log.Log(Level.Debug, $"HEVC scan done samples={_videoCount}");
     }
 
@@ -326,28 +324,27 @@ internal sealed partial class Engine
     }
 
     /// <summary>
-    /// Composition offset of the HEVC access unit [ofs, end): the reference value by index, then the picture order
-    /// count, or null when neither is available. In-band parameter sets are picked up on the way.
+    /// Reference composition offset of the HEVC access unit [ofs, end), or null when the reference has none.
+    /// <see cref="ApplyHevcOrder"/> replaces it with the picture order recorded here. In-band parameter sets are
+    /// picked up on the way.
     /// </summary>
     private int? HevcCtts(long ofs, long end)
     {
         const int MaxParameterSet = 1 << 14;
-        long poc = 0;
-        bool ok = false;
+        int type = -1, temporalId = 0;
+        int? lsb = null;
         for (long p = ofs; p + 6 <= end;)
         {
             long len = PeekU32(p);
             if (len < 2 || p + 4 + len > end) break;
-            int type = Peek(p + 4, 1)[0] >> 1;
+            type = Peek(p + 4, 1)[0] >> 1;
             if (type < 32)
             {
                 int n = (int)Math.Min(len, Hevc.SliceHeaderBytes);
                 var nal = Peek(p + 4, n);
                 nal = nal[..Math.Min(n, nal.Length)];
-                int lsb = _hevcSps is null ? -1 : Hevc.PocLsb(nal, _hevcSps, _hevcPps);
-                if (lsb < 0) break;
-                ok = true;
-                poc = HevcPoc(type, (nal[1] & 7) - 1, lsb);
+                temporalId = (nal[1] & 7) - 1;
+                if (_hevcSps is not null && Hevc.PocLsb(nal, _hevcSps, _hevcPps) is >= 0 and var value) lsb = value;
                 break;
             }
             if (type is 33 or 34 && len <= MaxParameterSet)
@@ -357,26 +354,15 @@ internal sealed partial class Engine
             }
             p += 4 + len;
         }
-        return PickCtts(ok ? poc - _firstPoc - (_videoCount - _firstPocIndex) : null);
-    }
-
-    private long HevcPoc(int type, int temporalId, int lsb)
-    {
-        bool start = _firstPocIndex < 0, reset = type is >= 16 and <= 20;
-        long max = 1L << _hevcSps!.Log2Poc, poc = lsb;
-        if (!start && !reset)
+        bool inReference = _refIndexed && _videoCount < _ref.VideoSamples.Length;
+        if (_hevcSps is not null)
         {
-            long prevLsb = _prevTid0Poc & (max - 1), msb = _prevTid0Poc - prevLsb;
-            if (lsb < prevLsb && prevLsb - lsb >= max / 2) msb += max;
-            else if (lsb > prevLsb && lsb - prevLsb > max / 2) msb -= max;
-            poc += msb;
+            // A sample that was refused after this call left its entry behind.
+            if (_hevcPictures.Count > 0 && _hevcPictures[^1].Sample == _samples.Count) _hevcPictures.RemoveAt(_hevcPictures.Count - 1);
+            _hevcPictures.Add(new HevcPicture(_samples.Count, type, temporalId, lsb, _hevcRestart, inReference));
+            _hevcRestart = false;
         }
-        if (start || reset) (_firstPoc, _firstPocIndex) = (poc, _videoCount);
-        // RASL pictures of a scan that starts at a CRA precede it and must not delay what follows.
-        else if (type is 8 or 9 && poc < _firstPoc) _firstPocIndex++;
-        // RASL, RADL and sub-layer non-reference pictures do not serve as POC reference.
-        if (temporalId == 0 && type is not (0 or 2 or 4 or (>= 6 and <= 14))) _prevTid0Poc = poc;
-        return poc;
+        return inReference ? _ref.VideoSamples[_videoCount].Ctts : null;
     }
 
     // -- Intra codecs and MPEG-2 ----------------------------------------------------
@@ -418,76 +404,146 @@ internal sealed partial class Engine
         foreach (var (start, end) in Regions())
         {
             long sample = start;
-            while ((sample = _scan.Find([0, 0, 1, 0xB3], sample, StartLimit(end, 4))) >= 0 && !IsMpegStart(sample, 0xB3)) sample += 4;
+            while ((sample = _scan.Find([0, 0, 1, 0xB3], sample, StartLimit(end, 4))) >= 0 && !IsMpegStart(sample)) sample += 4;
             if (sample < 0) continue;
-            // MPEG-1 has no picture extension that could confirm a picture header.
-            _mpeg1 = _scan.Find([0, 0, 1, 0xB5], sample, Math.Min(end, sample + 160)) < 0;
             if (_pcmLayoutKnown) GapAudio(start, sample);
             int index = 0; // decoding position inside the GOP
             while (sample >= 0 && sample <= _stop)
             {
                 ct.ThrowIfCancellationRequested();
-                byte code = Peek(sample + 3, 1)[0];
-                if (code != 0) index = 0; // the temporal reference restarts with every GOP
-                // The first picture keeps the sequence and GOP headers in front of it.
-                long picture = code == 0 ? sample : _scan.Find(PictureStart, sample, end);
+                if (Peek(sample + 3, 1)[0] != 0) index = 0; // the temporal reference restarts with every GOP
+                long next = MpegPictureEnd(sample, end, out long picture, out long lastSlice, out long dataEnd), stop = next < 0 ? end : next;
                 if (picture < 0) break;
-                long next = MpegPictureEnd(picture, end, out long lastSlice), stop = next < 0 ? end : next;
                 var h = Peek(picture, 6);
                 int tref = h.Length < 6 ? 0 : (h[4] << 2) | (h[5] >> 6);
-                var audio = MpegAudio(sample, lastSlice, stop);
-                long size = stop - audio.Total - sample, extra = next < 0 ? TrailingPcm(lastSlice, stop - audio.Total, size) : 0;
-                size -= extra;
+                GapRun audio = default;
+                long extra = 0;
+                if (dataEnd < 0)
+                {
+                    audio = MpegAudio(sample, lastSlice, stop);
+                    dataEnd = stop - audio.Total;
+                    if (next < 0) dataEnd -= extra = TrailingPcm(lastSlice, dataEnd, dataEnd - sample);
+                }
+                long size = dataEnd - sample;
                 StartClipAt(sample);
                 int ctts = PickCtts(tref - index++) ?? 0;
                 log.Log(Level.Info, $"MPEG2 at {sample}  size={size} compofs = {ctts}");
                 AddVideo(sample, size, ctts);
-                if (extra > 0) AddPcm(sample + size, extra, 0);
+                if (extra > 0) AddPcm(dataEnd, extra, 0);
                 if (audio.Total > 0) EmitRun(audio, stop - audio.Total);
+                else if (extra == 0 && dataEnd < stop)
+                {
+                    long pos = TakeAudio(dataEnd, end, IsMpegStart);
+                    if (pos != dataEnd) next = NextMpegStart(pos, end); // the search above may have stopped inside the audio
+                    if (next != pos) GapAudio(pos, next < 0 ? end : next, trailing: next < 0);
+                }
                 sample = next;
             }
         }
         log.Log(Level.Debug, $"MPEG2 scan done samples={_videoCount}");
     }
 
-    private bool _mpeg1;
+    private readonly Mpeg2Syntax _mpeg = new();
 
     /// <summary>
-    /// Checks the header behind a sequence, GOP or picture start code. Quiet PCM often contains 00 00 01, so with
+    /// True when a sequence, GOP or picture header starts at pos. Quiet PCM often contains 00 00 01, so with
     /// audio in the stream a start code alone proves nothing.
     /// </summary>
-    private bool IsMpegStart(long pos, byte code)
+    private bool IsMpegStart(long pos)
     {
         var h = Peek(pos, 24);
-        if (code == 0xB3)
+        if (h.Length < 7 || !h.StartsWith(StartCode.AsSpan(1))) return false;
+        h = h[..Math.Min(24, h.Length)];
+        if (h[3] == 0xB3)
         {
-            if (h.Length < 7) return false;
             int w = (h[4] << 4) | (h[5] >> 4), ht = ((h[5] & 0xF) << 8) | h[6];
             return (_width == 0 || w == _width) && (_height == 0 || ht == _height);
         }
-        if (code == 0xB8) return h.Length >= 12 && h.Slice(8, 3).SequenceEqual(StartCode.AsSpan(1));
-        if (code != 0) return false;
-        if (!_pcmLayoutKnown) return true;
+        if (h[3] == 0xB8) return h.Length >= 12 && h.Slice(8, 3).SequenceEqual(StartCode.AsSpan(1));
+        if (h[3] != 0) return false;
+        if (_ref.Audio.Count == 0) return true;
         if (h.Length < 12 || (h[5] >> 3 & 7) is < 1 or > 4) return false;
-        return _mpeg1 || h[8..].IndexOf([(byte)0, (byte)0, (byte)1, (byte)0xB5]) >= 0;
+        return _mpeg.Mpeg1 || h[8..].IndexOf([(byte)0, (byte)0, (byte)1, (byte)0xB5]) >= 0;
     }
 
-    /// <summary>Start of the next sample after a picture header, or -1; also finds the last slice of the picture.</summary>
-    private long MpegPictureEnd(long picture, long end, out long lastSlice)
+    private long NextMpegStart(long pos, long end)
     {
-        // Frame pictures of interlaced sequences round the height up to 32 lines.
-        int rows = _height == 0 ? 0xAF : Math.Min(0xAF, (_height + 31) / 32 * 2), row = 1;
-        lastSlice = picture;
-        for (long pos = picture + 4; (pos = _scan.Find([0, 0, 1], pos, end)) >= 0; pos += 3)
+        while ((pos = _scan.Find([0, 0, 1], pos, end)) >= 0 && !IsMpegStart(pos)) pos++;
+        return pos;
+    }
+
+    /// <summary>
+    /// Start of the next sample after the one at sample, or -1. Also finds the picture header, the last slice and,
+    /// unless the picture is damaged (-1), the end of its data.
+    /// </summary>
+    private long MpegPictureEnd(long sample, long end, out long picture, out long lastSlice, out long dataEnd)
+    {
+        const int MaxSlice = 1 << 20;
+        int row = 1;
+        picture = lastSlice = dataEnd = -1;
+        for (long pos = sample; (pos = _scan.Find([0, 0, 1], pos, end)) >= 0; pos += 3)
         {
-            var s = Peek(pos + 3, 1);
-            if (s.IsEmpty) break;
-            byte code = s[0];
-            if (code >= row && code <= rows) (lastSlice, row) = (pos, code);
-            else if (IsMpegStart(pos, code)) return pos;
+            var s = Peek(pos, 24);
+            if (s.Length < 4) break;
+            byte code = s[3];
+            if (picture < 0 || lastSlice == picture)
+            {
+                if (code == 0 && picture < 0) picture = lastSlice = pos;
+                if (code is 0 or 0xB3 or 0xB5) _mpeg.Header(s);
+            }
+            if (picture < 0 || pos == picture) continue;
+            int rows = Math.Min(0xAF, _mpeg.Rows);
+            if (code >= row && code <= rows)
+            {
+                (lastSlice, row) = (pos, code);
+                if (code < rows) continue;
+                var data = _scan.Get(pos, MaxSlice);
+                int length = _mpeg.LastSliceLength(data[..(int)Math.Min(data.Length, end - pos)]);
+                if (length == 0) continue;
+                dataEnd = MpegPadding(sample, pos + length, end, out long next);
+                return next;
+            }
+            if (IsMpegStart(pos)) return pos;
         }
         return -1;
     }
+
+    /// <summary>Extends the picture data that ends at pos over a sequence end code and the zero stuffing of constant bit rate streams.</summary>
+    private long MpegPadding(long sample, long pos, long end, out long next)
+    {
+        if (Peek(pos, 4).StartsWith([(byte)0, (byte)0, (byte)1, (byte)0xB7])) pos += 4;
+        next = NextMpegStart(pos, end);
+        long stop = next < 0 ? end : next, zeros = pos;
+        while (zeros < stop)
+        {
+            var s = _side.Get(zeros, 1);
+            if (s.IsEmpty) break;
+            if (s.Length > stop - zeros) s = s[..(int)(stop - zeros)];
+            int i = s.IndexOfAnyExcept((byte)0);
+            zeros += i < 0 ? s.Length : i;
+            if (i >= 0) break;
+        }
+        if (zeros == pos) return pos;
+        if (!_pcmLayoutKnown) return zeros == stop ? stop : pos;
+        // Silence looks like stuffing, so stuffing is assumed only where a known audio length leaves room for it.
+        foreach (var run in ExpectedRuns(end - pos, SequenceLookAhead))
+            if (pos + run.Total == end || IsMpegStart(pos + run.Total)) return pos;
+        if (next >= 0)
+        {
+            long expected = _ref.VMax > 0 && _ref.VMin == _ref.VMax ? stop - sample - _ref.VMax : ExpectedGap();
+            if (expected == 0 && zeros == stop) return stop;
+            foreach (long total in _ref.GapKinds.Select(r => r.Total).Prepend(expected))
+            {
+                if (total <= 0 || stop - total <= pos || stop - total > zeros) continue;
+                _mpegStuffed = true;
+                return stop - total;
+            }
+        }
+        // The last chunk has a length of its own; it starts with the audio frame that holds the first other byte.
+        return _mpegStuffed ? Math.Max(pos, stop - (stop - zeros + PcmFrame - 1) / PcmFrame * PcmFrame) : pos;
+    }
+
+    private bool _mpegStuffed; // zero stuffing has been seen between a picture and its audio
 
     /// <summary>
     /// Audio stored between the picture in [sample, stop) and the next one. MPEG-2 pictures have no length field, so
@@ -505,14 +561,22 @@ internal sealed partial class Engine
 
         var best = runs.OrderByDescending(r => r.Total).FirstOrDefault(r => RunLooksLikePcm(r, stop - r.Total));
         // Content cannot separate lengths that differ by less than one block, such as 1601 and 1602 frames: the cadence can.
-        long cadence = !_refIndexed ? 0 : _ref.GapPeriod > 0 && n >= _ref.GapPeriodStart
-            ? after[_ref.GapPeriodStart + (n - _ref.GapPeriodStart) % _ref.GapPeriod] : indexed ? after[n] : 0;
+        long cadence = ExpectedGap();
         if (cadence > 0 && best.Total - cadence > 0 && best.Total - cadence < PcmBlock * PcmFrame)
         {
             int k = runs.FindIndex(r => r.Total == cadence);
             if (k >= 0) return runs[k];
         }
         return best;
+    }
+
+    /// <summary>Bytes the reference stores after the current picture, continued periodically behind its end; -1 when unknown.</summary>
+    private long ExpectedGap()
+    {
+        int n = _videoCount, start = _ref.GapPeriodStart;
+        if (!_refIndexed) return -1;
+        if (_ref.GapPeriod > 0 && n >= start) return _ref.GapAfter[start + (n - start) % _ref.GapPeriod];
+        return n < _ref.GapAfter.Length ? _ref.GapAfter[n] : -1;
     }
 
     /// <summary>
@@ -536,28 +600,64 @@ internal sealed partial class Engine
             long pos = start, gap = start;
             while ((pos = _scan.Find([0xFF, 0xD8, 0xFF], pos, StartLimit(end, 3))) >= 0)
             {
-                long eoi = _scan.Find([0xFF, 0xD9], pos + 3, end);
-                if (eoi < 0) break;
+                ct.ThrowIfCancellationRequested();
+                long size = JpegSize(pos, end);
+                if (size == 0)
+                {
+                    pos++;
+                    continue;
+                }
                 GapAudio(gap, pos);
                 StartClipAt(pos);
-                long size = eoi + 2 - pos;
                 log.Log(Level.Info, $"jpeg  at {pos}  size={size}");
                 AddVideo(pos, size, 0);
-                pos = gap = TakeAudio(pos + size, end, p => Peek(p, 3).StartsWith([(byte)0xFF, (byte)0xD8, (byte)0xFF]));
+                pos = gap = TakeAudio(pos + size, end, p => JpegSize(p, end) > 0);
             }
             GapAudio(gap, end, trailing: true);
         }
     }
 
+    /// <summary>
+    /// Size of the JPEG image at pos, or 0. The segments are followed one by one: audio imitates the start marker, and
+    /// tables or embedded thumbnails may contain an end marker.
+    /// </summary>
+    private long JpegSize(long pos, long end)
+    {
+        if (!Peek(pos, 3).StartsWith([(byte)0xFF, (byte)0xD8, (byte)0xFF])) return 0;
+        bool frame = false, scan = false;
+        for (long p = pos + 2; p + 2 <= end;)
+        {
+            if (scan && (p = _side.Find([0xFF], p, end - 1)) < 0) return 0;
+            var h = _side.Get(p, 4);
+            if (h.Length < 2 || h[0] != 0xFF) return 0;
+            byte code = h[1];
+            if (code == 0xD9) return frame && scan ? p + 2 - pos : 0;
+            if (code == 0xD8) return 0; // the next image started before this one ended
+            if (code == 0xFF) p++;
+            else if (code is 0xC4 or 0xDA or 0xDB or 0xDC or 0xDD or 0xFE || (!scan && code is >= 0xC0 and not (>= 0xD0 and <= 0xD7)))
+            {
+                int length = h.Length < 4 ? 0 : h.U16(2);
+                if (length < 2) return 0;
+                frame |= code is >= 0xC0 and <= 0xCF and not (0xC4 or 0xC8 or 0xCC);
+                scan |= code == 0xDA && frame;
+                p += 2 + length;
+            }
+            else if (scan) p += 2; // stuffed byte, restart marker or damaged data
+            else return 0;
+        }
+        return 0;
+    }
+
     private void ScanDv()
     {
-        DefaultSize(960, 720);
-        long size = _ref.VMax != 0 ? _ref.VMax : 120000;
+        long size = _ref.VMax;
         foreach (var (start, end) in Regions())
         {
             long pos = start, gap = start;
             while ((pos = _scan.Find([0x1F], pos, Math.Min(end - 79, StartLimit(end, 1)))) >= 0)
             {
+                // Without a reference the header tells 625/50 from 525/60; it holds no reliable sign of DV50 or DV100.
+                if (_ref.VMax == 0 && _videoCount == 0) size = Peek(pos, 4) is { Length: >= 4 } h && (h[3] & 0x80) != 0 ? 144000 : 120000;
                 if (!IsDvFrame(pos, size))
                 {
                     pos++;
@@ -572,7 +672,8 @@ internal sealed partial class Engine
             }
             GapAudio(gap, end, trailing: true);
         }
-        _videoCodec = size switch { 144000 => "dvpp", 240000 => "dvhp", _ => "dvc " };
+        DefaultSize(size is 120000 or 144000 ? 720 : 960, size switch { 120000 => 480, 144000 => 576, _ => 720 });
+        _videoCodec = size switch { 144000 => "dvcp", 240000 => "dvhp", _ => "dvc " };
     }
 
     /// <summary>DV header block plus a DIF sequence marker every 12000 bytes.</summary>
@@ -637,6 +738,7 @@ internal sealed partial class Engine
         log.Log(Level.Info, $"CanonRepi Video_Chunk Count={chunks}");
         log.Log(Level.Info, $"CanonRepi LPCM_Record Count={audio}");
         if (audio > 0 && !IsPcm) log.Log(Level.Warning, $"CanonRepi LPCM records found, but the audio codec is {_audioCodec}: use a reference with PCM audio or -af");
+        ApplyHevcOrder();
         _videoCodec = "hvc1";
     }
 

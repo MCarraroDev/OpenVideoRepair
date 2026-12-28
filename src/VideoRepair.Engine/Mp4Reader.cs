@@ -3,7 +3,7 @@ using System.Text;
 
 namespace VideoRepair.Engine;
 
-internal readonly record struct SampleRec(long Ofs, long Size, int Ctts, bool IsVideo, int Track = -1);
+internal readonly record struct SampleRec(long Ofs, long Size, int Ctts, bool IsVideo, int Track = -1, bool Sync = true);
 
 internal readonly record struct Box(string Type, long Start, long Body, long End);
 
@@ -354,8 +354,8 @@ internal static class Mp4Reader
                 tr.Enda = (tr.LpcmFlags & 2) != 0 ? 1 : 2;
                 ext = 72;
             }
-            // QuickTime version 1 entries always say 16 bits; the fourcc is authoritative for 24-bit PCM.
-            if (tr.Fourcc == "in24") tr.Bits = 24;
+            // QuickTime version 1 entries always say 16 bits; the fourcc is authoritative for wider PCM.
+            tr.Bits = tr.Fourcc switch { "in24" => 24, "in32" or "fl32" => 32, "fl64" => 64, _ => tr.Bits };
             var it = new BoxIter(e[ext..]);
             while (it.Next())
             {

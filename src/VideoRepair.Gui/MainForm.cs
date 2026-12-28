@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace VideoRepair.Gui;
 
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
     private const string AppName = "OpenVideoRepair";
     private const string Version = "0.1.0-beta";
@@ -338,7 +338,11 @@ internal sealed class MainForm : Form
 
     private void ChooseInput()
     {
-        if (PickMovies("Choose broken movie file", false) is not [var path, ..]) return;
+        if (PickMovies("Choose broken movie file", false) is [var path, ..]) SetInput(path);
+    }
+
+    private void SetInput(string path)
+    {
         _input = path;
         _inputLabel.Text = Path.GetFileName(path);
         if (_outputDir == "") SetOutputDir(DefaultOutputDir(path));
@@ -347,7 +351,11 @@ internal sealed class MainForm : Form
 
     private void ChooseReference()
     {
-        if (PickMovies("Choose a non-broken reference movie file", false) is not [var path, ..]) return;
+        if (PickMovies("Choose a non-broken reference movie file", false) is [var path, ..]) SetReference(path);
+    }
+
+    private void SetReference(string path)
+    {
         _reference = path;
         _refLabel.Text = Path.GetFileName(path);
     }
@@ -377,8 +385,12 @@ internal sealed class MainForm : Form
 
     // ------------------------------------------------------------------ job
 
-    private void Inform(string message, MessageBoxIcon icon = MessageBoxIcon.Information) =>
-        MessageBox.Show(this, message, AppName, MessageBoxButtons.OK, icon);
+    private void Inform(string message, MessageBoxIcon icon = MessageBoxIcon.Information)
+    {
+        // A modal box would hang an unattended run.
+        if (_automationMessages is { } messages) messages.Add(message);
+        else MessageBox.Show(this, message, AppName, MessageBoxButtons.OK, icon);
+    }
 
     private Task ScanAsync()
     {
@@ -546,6 +558,7 @@ internal sealed class MainForm : Form
             }
         }
         if (_percent >= 0) _progress.Value = _percent;
+        SampleProgress();
         if (status is not null && _cts is { IsCancellationRequested: false })
             _status.Text = _fileCounter + status.Replace("[INFO] ", "");
         if (batch.Count == 0) return;

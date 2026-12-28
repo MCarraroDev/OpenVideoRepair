@@ -33,11 +33,11 @@ internal sealed class Params
     {
         "aivx" => "avc1",
         "crx " => "CRAW",
-        "m2v1" or "m2v " or "mp2v" => "MPG2",
+        "m2v1" or "m2v " or "mp2v" or "m1v " or "m1v1" or "mp1v" => "MPG2",
         "dvpp" or "dvhp" => "dvc ",
         // The last character of XDCAM and HDV codes only encodes the raster and frame rate.
         "hev1" => "hvc1",
-        "dvcp" or "dv5n" or "dv5p" or "dvh1" or "dvh2" or "dvh3" or "dvh5" or "dvh6" or "dvhq" => "dvc ",
+        "dvcp" or "dvpn" or "dv5n" or "dv5p" or "dvh1" or "dvh2" or "dvh3" or "dvh5" or "dvh6" or "dvhq" => "dvc ",
         _ when codec.AsSpan() is ['x', 'd', 'v' or '5', _] or ['h', 'd', 'v', _] => "MPG2",
         _ => codec,
     };

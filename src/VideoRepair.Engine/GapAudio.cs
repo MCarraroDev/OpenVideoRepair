@@ -11,7 +11,7 @@ internal sealed partial class Engine
     private long _aacFrames, _aacMissed;
     private bool _pcmLayoutKnown;
 
-    private bool IsPcm => _audioCodec is "sowt" or "twos" or "in24" or "lpcm" or "raw ";
+    private bool IsPcm => _audioCodec is "sowt" or "twos" or "in24" or "in32" or "fl32" or "fl64" or "lpcm" or "raw ";
     private long PcmFrame => Math.Max(1, (long)(_bits / 8) * _channels);
     private bool FillGaps => !_pcmFilter && !_aacFilter;
 
@@ -182,7 +182,7 @@ internal sealed partial class Engine
         if (bytes < 2) return true; // shortcut: 8-bit audio is not checked, add a threshold for it if noise shows up
         var a = _ref.Audio.FirstOrDefault();
         uint flags = a?.LpcmFlags ?? 0;
-        bool isFloat = _audioCodec == "lpcm" && (flags & 1) != 0;
+        bool isFloat = _audioCodec is "fl32" or "fl64" || (_audioCodec == "lpcm" && (flags & 1) != 0);
         bool little = _audioCodec switch { "sowt" => true, "lpcm" => (flags & 2) == 0, _ => a?.Enda == 1 };
         int hi = little ? bytes - 1 : 0, lo = little ? bytes - 2 : 1;
         for (long end = ofs + len; ofs + step <= end;)

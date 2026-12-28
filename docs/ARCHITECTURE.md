@@ -19,9 +19,10 @@ flowchart TD
 | `EngineApi.cs` | Public entry point `RepairEngine.Run(args, onLine, onProgress, cancellationToken)` |
 | `Options.cs` | Command line and logger |
 | `Engine.cs` | Orchestration, parameter merging, auto-select, scan window, clip splitting, entropy |
-| `Scanners.cs` | H.264, HEVC, ProRes, MPEG-2, JPEG, DV, Canon REPI and CRM scanners; signature search with `SearchValues<byte>` |
+| `Scanners.cs` | H.264, HEVC, ProRes, MPEG-2, JPEG/MJPEG, DV, Canon REPI and CRM scanners; signature search with `SearchValues<byte>` |
 | `H264.cs` | SPS and slice header parsing (`ref struct` bit reader) |
-| `Hevc.cs` | HEVC slice header helpers (first-slice flag, POC) |
+| `Hevc.cs` / `HevcOrder.cs` | HEVC slice header helpers; POC/composition ordering for closed and open GOP (IDR/BLA/CRA, lost frames) |
+| `Mpeg2.cs` | MPEG-2 picture/slice boundary parsing (exact picture end, GOP/B-frames) |
 | `FrameDictionary.cs` | Reference audio frame hash dictionary for raw AAC gap recovery |
 | `GapAudio.cs` | PCM/AAC audio recovery between video samples, multi-chunk and multi-track |
 | `Atoms.cs` | Stray atom collection for `-qtrc` reconstruction and `-nfd` clip detection |
@@ -30,7 +31,7 @@ flowchart TD
 | `Mp4Reader.cs` / `Mp4Writer.cs` | Box parsing and streaming muxing |
 | `Output.cs` | Writing, raw outputs and verification |
 
-The front ends only pass arguments in and read log lines and progress out. The GUI (`RepairJob.cs`) builds an argument list, runs the engine in-process on a worker thread and parses its log lines for the report.
+The front ends only pass arguments in and read log lines and progress out. The GUI (`RepairJob.cs`) builds an argument list, runs the engine in-process on a worker thread and parses its log lines for the report. Hidden GUI switches `--e2e` and `--e2e-stop` drive the real form controls for WinForms end-to-end automation; `--smoke` only opens and closes the window.
 
 ## Data flow
 

@@ -29,6 +29,23 @@ internal ref struct BitReader(ReadOnlySpan<byte> data)
         return v;
     }
 
+    public int Position => _pos;
+
+    /// <summary>The next n (at most 25) bits without consuming them; zeros past the end.</summary>
+    public int Peek(int n)
+    {
+        uint v = 0;
+        int at = _pos >> 3;
+        for (int i = 0; i < 4; i++) v = v << 8 | (at + i < _data.Length ? _data[at + i] : 0u);
+        return (int)(v << (_pos & 7) >> (32 - n));
+    }
+
+    public void Skip(int n)
+    {
+        if (n > _data.Length * 8 - _pos) Fail = true;
+        else _pos += n;
+    }
+
     public long Ue()
     {
         int zeros = 0;

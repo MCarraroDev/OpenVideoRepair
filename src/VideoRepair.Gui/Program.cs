@@ -7,6 +7,8 @@ static class Program
     {
         var smoke = args.Contains("--smoke");
         ApplicationConfiguration.Initialize();
+        // Hidden test modes, see MainForm.Automation.cs.
+        if (args is ["--e2e" or "--e2e-stop", ..]) return MainForm.RunAutomation(args);
         // In smoke mode an exception must fail the process instead of opening a dialog.
         if (smoke) Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
         if (smoke && !SelfCheck()) return 2;

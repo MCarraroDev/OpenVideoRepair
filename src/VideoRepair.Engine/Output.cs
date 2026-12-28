@@ -174,7 +174,7 @@ internal sealed partial class Engine
             {
                 Copy(s.Ofs, s.Size, writer, annexB ? null : rawVideo);
                 if (annexB && rawVideo is not null) WriteAnnexB(rawVideo, s);
-                writer?.EndSample(tracks[0], (uint)s.Size, _videoDelta, s.Ctts);
+                writer?.EndSample(tracks[0], (uint)s.Size, _videoDelta, s.Ctts, s.Sync);
             }
             else
             {

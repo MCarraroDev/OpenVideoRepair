@@ -24,9 +24,9 @@ A recording cut off by a power loss, a full card or a camera crash often keeps i
 
 | Area | Support |
 |---|---|
-| Video recovery | H.264, HEVC, ProRes, MPEG-2 / XDCAM |
-| Basic scanners | JPEG, DV |
-| Audio recovery | PCM in gaps (multi-chunk, multi-track); AAC with ADTS headers or raw AAC frames matching the reference audio track |
+| Video recovery | H.264, HEVC (closed/open GOP, CRA/BLA POC), ProRes, MPEG-2 / XDCAM, MJPEG |
+| Basic scanners | JPEG and DV (including `dvcp` PAL) |
+| Audio recovery | PCM in gaps (multi-chunk, multi-track, 16/24/32-bit and float), AAC with ADTS headers or raw AAC frames matching the reference audio track |
 | Canon | REPI records (HEVC, video + LPCM); CRM payload fallback |
 | Containers | MP4/QuickTime reading and writing, 64-bit `mdat`, multiple tracks |
 | Raw output | `-ov` (Annex B for H.264/HEVC), `-oa` |
@@ -125,18 +125,19 @@ Key options. The full table is in [docs/CLI.md](docs/CLI.md).
 .\scripts\publish-cli-aot.ps1       # Native AOT CLI -> dist\cli
 ```
 
-Native AOT publishing also needs the Visual Studio "Desktop development with C++" tools. The harness accepts `--cli <exe>` to test a published CLI and `--gui <exe>` to add a GUI smoke test.
+Native AOT publishing also needs the Visual Studio "Desktop development with C++" tools. The harness accepts `--cli <exe>` to test a published CLI and `--gui <exe>` to add GUI smoke tests and real WinForms end-to-end automation (`--e2e` and `--e2e-stop`, using hidden switches of the GUI executable).
 
-Verified in local validation: **19/19 active test groups pass** with the published Native AOT CLI and self-contained GUI smoke test; 2 groups (`qtrc`, `nfd`) are explicit skips because the harness has no reliable fixture for them. The CI badge above reports the current state of the workflow.
+Verified in local validation: **26/26 test groups pass, 0 skipped** with the published Native AOT CLI and the self-contained single-file GUI, including `-qtrc`, `-nfd`, HEVC open-GOP, 2× longer MPEG-2, MJPEG/PCM layouts and real GUI Scan/Stop automation. The GUI stop test generates a large (~400 MB) temporary fixture so the scan is still running when Stop is clicked. `scripts\gui-e2e.ps1` runs the same GUI checks standalone. The CI badge above reports the current state of the workflow.
 
 ## Compatibility and limitations
 
 - Tested with `ffmpeg`-generated fixtures only, not real camera files.
 - Raw AAC is recovered when frames can be matched against the reference audio track; AAC without ADTS whose bytes differ from the reference is not split, so audio may be lost.
 - Canon CRM: payload scan and generic re-mux only; no full `ftyp/moov/free/mdat` container reconstruction or 24-bit audio repair.
-- PCM audio gaps work when they follow the reference layout; heavily damaged or noisy PCM can be dropped. MPEG-2, ProRes, DV and MJPEG with PCM now pass the synthetic fixtures.
-- `-nfd` needs at least 30 samples per clip and does not combine with `-canoncrm` / `-qtrc`; `-qtrc` is a fallback for stray atoms and has no dedicated regression assertion yet.
-- HEVC open-GOP timestamps after lost frames keep an offset until the next IDR; ICOD/AIC and MP4V scanners are not implemented.
+- MPEG-2, ProRes, DV and MJPEG with PCM pass synthetic fixtures including 2× reference length, mono/stereo, 44.1/48 kHz and multi-chunk gaps. Remaining edge cases: two-track final odd chunk, variable 512-byte audio padding, zero-filled video taken as silence, truncated last picture, MPEG-2 field-picture pairs.
+- HEVC open-GOP/CRA ordering and PTS after a lost frame are covered by synthetic tests; real camera streams are untested.
+- `-nfd` needs at least 30 samples per clip and does not combine with `-canoncrm` / `-qtrc`; `-qtrc` handles stray `stsc`/`stco`/`co64`/`stsz`/`ctts` atoms without crashing when tables are missing.
+- ICOD/AIC and MP4V scanners are not implemented; DV without a reference needs explicit audio parameters (`-af`).
 
 Details: [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 
