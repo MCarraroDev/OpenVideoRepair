@@ -7,8 +7,8 @@ namespace VideoRepair.Gui;
 
 internal sealed class MainForm : Form
 {
-    private const string AppName = "VideoRepair Clean-Room";
-    private const string Version = "5.0.0.1-clone";
+    private const string AppName = "OpenVideoRepair";
+    private const string Version = "0.1.0-beta";
     private const string NotSelected = "<not yet selected>";
     private const int MaxLogLines = 400;
     private const string MovieFilter = "Movies|*.mp4;*.mov;*.m4v;*.3gp;*.m2v;*.mkv|All files|*.*";
@@ -303,7 +303,7 @@ internal sealed class MainForm : Form
             (grid, false),
             (Hint("Profiles: automatic = -auto; canon_dat_repair = -canonrepi; h264/h265 best = -strictfnc."), false),
             (Hint("Custom parameters use the engine syntax, e.g.  -single -noctts -af twos -qtrc -canoncrm"), false),
-            (Hint("Clean-room build: no licence, activation or demo limits; no network calls."), false),
+            (Hint("Independent build: no licence, activation or demo limits; no network calls."), false),
             (new Panel { Height = 0 }, true));
         page.AutoScroll = true;
         return page;

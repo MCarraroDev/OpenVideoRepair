@@ -107,7 +107,8 @@ internal sealed class Options
     public bool Flag(string name) => _values.ContainsKey(name);
     public string Str(string name) => _values.TryGetValue(name, out var v) ? (string)v : "";
     public double Num(string name) => _values.TryGetValue(name, out var v) ? (double)v : 0;
-    public int Int(string name) => _values.TryGetValue(name, out var v) ? (int)Math.Min((long)v, int.MaxValue) : 0;
+    public int Int(string name) => (int)Math.Min(Long(name), int.MaxValue);
+    public long Long(string name) => _values.TryGetValue(name, out var v) ? (long)v : 0;
 
     /// <summary>Python int(raw, 0): decimal, 0x, 0o, 0b; "010" is rejected.</summary>
     private static bool TryInt(string raw, out long value)

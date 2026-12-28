@@ -64,7 +64,7 @@ internal static class H264
     public const int SliceHeaderBytes = 96;
 
     /// <summary>Removes emulation prevention bytes; returns the number of bytes written.</summary>
-    private static int Unescape(ReadOnlySpan<byte> src, Span<byte> dst)
+    public static int Unescape(ReadOnlySpan<byte> src, Span<byte> dst)
     {
         int n = 0;
         for (int i = 0; i < src.Length; i++)

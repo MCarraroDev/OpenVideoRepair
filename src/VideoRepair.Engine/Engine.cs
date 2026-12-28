@@ -36,6 +36,8 @@ internal sealed class Params
         "m2v1" or "m2v " or "mp2v" => "MPG2",
         "dvpp" or "dvhp" => "dvc ",
         // The last character of XDCAM and HDV codes only encodes the raster and frame rate.
+        "hev1" => "hvc1",
+        "dvcp" or "dv5n" or "dv5p" or "dvh1" or "dvh2" or "dvh3" or "dvh5" or "dvh6" or "dvhq" => "dvc ",
         _ when codec.AsSpan() is ['x', 'd', 'v' or '5', _] or ['h', 'd', 'v', _] => "MPG2",
         _ => codec,
     };
@@ -73,12 +75,16 @@ internal sealed partial class Engine(Options opts, Logger log, Action<int>? onPr
     private string _videoCodec = "", _audioCodec = "", _refVideoFourcc = "";
     private int _width, _height, _channels, _rate, _bits, _audioTracks;
     private uint _videoTimescale, _videoDelta;
-    private bool _pcm, _aac, _noctts, _canonRepi, _canonCrm, _qtrc;
+    private bool _pcmFilter, _aacFilter, _noctts, _canonRepi, _canonCrm, _qtrc;
 
     private readonly List<SampleRec> _samples = [];
     private int _videoCount;
-    private int _gapAudioIndex;
     private List<(long Start, long End)>? _regions;
+
+    // Scan window: samples start in [_from, _stop]. Only a scan sets it; -sim takes the whole reference.
+    private long _from, _stop = long.MaxValue;
+    /// <summary>False when the window skips samples, so that they cannot be matched with the reference by index.</summary>
+    private bool _refIndexed = true;
 
     private bool _scanning;
     private int _percent = -1;
@@ -106,7 +112,7 @@ internal sealed partial class Engine(Options opts, Logger log, Action<int>? onPr
     private void OnBlock(long ofs)
     {
         ct.ThrowIfCancellationRequested();
-        if (_scanning) Progress(50.0 * ofs / _size); // scan fills 0-50, writing 50-100
+        if (_scanning) Progress(50.0 * (ofs - _from) / Math.Max(1, Math.Min(_stop, _size) - _from)); // scan fills 0-50, writing 50-100
     }
 
     /// <summary>At least n bytes at ofs (fewer at EOF) without moving the scan window.</summary>
@@ -124,11 +130,51 @@ internal sealed partial class Engine(Options opts, Logger log, Action<int>? onPr
         if (_regions is not null) return _regions;
         _regions = Mp4Reader.Boxes(_peek, 0, _size).Where(b => b.Type == "mdat" && b.End > b.Body).Select(b => (b.Body, b.End)).ToList();
         if (_regions.Count == 0) _regions.Add((0, _size));
+        _refIndexed = _from <= _regions[0].Start;
+        _regions = _regions.Where(r => r.End > _from && r.Start <= _stop).Select(r => (Math.Max(r.Start, _from), r.End)).ToList();
         return _regions;
+    }
+
+    /// <summary>End of a search for an n-byte signature that must start inside the scan window.</summary>
+    private long StartLimit(long end, int n) => Math.Min(end, _stop + n);
+
+    /// <summary>-start/-stop are percentages of the file and yield to -startofs/-stopofs; a stop of 0 means no limit.</summary>
+    private void SetWindow()
+    {
+        _from = Pick("start", "startofs", 0);
+        _stop = Pick("stop", "stopofs", _size);
+        if (_stop == 0) _stop = _size;
+        _refIndexed = _from == 0;
+        log.Log(Level.Notice, $"start ofs  = {_from}");
+        log.Log(Level.Notice, $" stop ofs  = {_stop}");
+        if (_from > _stop) log.Log(Level.Warning, "scan window is empty: start lies behind stop");
+
+        long Pick(string percent, string absolute, long missing) => Math.Clamp(
+            opts.Flag(absolute) ? opts.Long(absolute) : opts.Flag(percent) ? (long)Math.Min(opts.Long(percent) * (double)_size / 100, _size) : missing, 0, _size);
+    }
+
+    /// <summary>Enables -simcorr: every later read of the input sees damaged mdat bytes.</summary>
+    private bool SimulateCorruption()
+    {
+        var mdat = Mp4Reader.Boxes(_peek, 0, _size).FirstOrDefault(b => b.Type == "mdat");
+        if (mdat.End <= mdat.Body)
+        {
+            log.Log(Level.Error, mdat.Type is null ? "simcorr failed: mdat atom not found" : "simcorr failed: empty mdat atom");
+            return false;
+        }
+        long seed = opts.Long("simcorr");
+        int level = opts.Flag("corrlvl") ? (int)Math.Clamp(opts.Long("corrlvl"), 1, 10) : 5;
+        var damage = new SimCorruption(mdat.Body, mdat.End - mdat.Body, (ulong)seed, level);
+        log.Log(Level.Notice, $"simcorr enabled: seed={seed} mdat={mdat.Body}-{mdat.End} corrlvl={level} blocks={damage.Blocks.Count}");
+        for (int i = 0; i < damage.Blocks.Count; i++)
+            log.Log(Level.Info, $"simcorr block {i} offset={damage.Blocks[i].Ofs} size={damage.Blocks[i].Size} seed={damage.Blocks[i].Seed}");
+        _scan.Overlay = _side.Overlay = _peek.Overlay = damage;
+        return true;
     }
 
     private bool AddVideo(long ofs, long size, long ctts)
     {
+        if (ofs < _from || ofs > _stop) return false;
         if (size <= 0 || size >= _size || ofs < 0 || ofs + size > _size)
         {
             log.Log(Level.Error, $"add_video_samples: invalid size ({size})");
@@ -141,6 +187,7 @@ internal sealed partial class Engine(Options opts, Logger log, Action<int>? onPr
 
     private bool AddAudio(long ofs, long size, int track = -1)
     {
+        if (ofs < _from || ofs > _stop) return false;
         if (size <= 0 || size >= _size || ofs < 0 || ofs + size > _size)
         {
             log.Log(Level.Error, $"addAudioSample: invalid size ({size})");
@@ -167,6 +214,7 @@ internal sealed partial class Engine(Options opts, Logger log, Action<int>? onPr
         _peek = new FileWindow(_handle, _size, 1 << 16, _ => ct.ThrowIfCancellationRequested());
         log.Log(Level.Debug, $"input size = {_size}");
 
+        if (opts.Flag("simcorr") && !SimulateCorruption()) return 1;
         LoadReference();
         if (opts.Flag("log") && !log.OpenFile("movdump.txt"))
             log.Log(Level.Error, "Could not open file \"movdump.txt\" for logging!");
@@ -190,8 +238,14 @@ internal sealed partial class Engine(Options opts, Logger log, Action<int>? onPr
                 AddAudio(s.Ofs, s.Size);
             }
         }
-        else if (_qtrc) log.Log(Level.Warning, "QT reconstruction non supportata in questa build del clone");
-        else Scan();
+        else
+        {
+            SetWindow();
+            if (_qtrc) ReconstructQt();
+            else Scan();
+            ReportGapAudio();
+            if (_stop < _size) log.Log(Level.Notice, $"stopped: maxofs reached ({_stop})");
+        }
         _scanning = false;
 
         if (opts.Flag("verify")) VerifySamples();
@@ -254,8 +308,8 @@ internal sealed partial class Engine(Options opts, Logger log, Action<int>? onPr
         _canonRepi = opts.Flag("canonrepi");
         _canonCrm = opts.Flag("canoncrm");
         _qtrc = opts.Flag("qtrc");
-        _pcm = opts.Flag("pcm");
-        _aac = opts.Flag("aac");
+        _pcmFilter = opts.Flag("pcm");
+        _aacFilter = opts.Flag("aac");
     }
 
     private static bool SamePath(string a, string b) =>

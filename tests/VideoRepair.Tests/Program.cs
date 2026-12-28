@@ -1,4 +1,4 @@
-﻿// Port of clone/tests/test_clone.py. No NuGet packages; needs ffmpeg/ffprobe on PATH.
+﻿// OpenVideoRepair test harness. No NuGet packages; needs ffmpeg/ffprobe on PATH.
 // Usage: VideoRepair.Tests [--cli <movdump exe>] [--gui <gui exe>]
 using System.Buffers.Binary;
 using System.Diagnostics;
@@ -20,7 +20,6 @@ var root = new DirectoryInfo(AppContext.BaseDirectory);
 while (root is not null && !File.Exists(Path.Combine(root.FullName, "VideoRepair.sln"))) root = root.Parent;
 if (root is null) { Console.WriteLine("FAIL: VideoRepair.sln not found above " + AppContext.BaseDirectory); return 2; }
 string fix = Path.Combine(root.FullName, "tests", "fixtures");
-string pyFix = Path.Combine(root.FullName, "..", "clone", "tests", "fixtures");
 Directory.CreateDirectory(fix);
 string F(string name) => Path.Combine(fix, name);
 
@@ -36,17 +35,25 @@ var tests = new (string Name, Action Body)[]
     ("mpeg2", () => TestVideo("mpeg2", "mov", "mpeg2video", "MPEG2 at", 25)),
     ("pcm", TestPcm), ("raw+entropy", TestRawAndEntropy), ("sim+verify", TestSim),
     ("repi", TestRepi), ("crm", TestCrm),
+    ("hev1", TestHev1), ("scan window", TestScanWindow), ("aac raw recovery", TestAacRaw), ("simcorr", TestSimCorr),
+    ("pcm multi-chunk gap", TestPcmMultiChunk),
+    ("prores+pcm", () => TestWithPcm("prores_pcm", "prores", ["-c:v", "prores_ks", "-profile:v", "proxy", "-pix_fmt", "yuv422p10le", "-vendor", "apl0"], "320x240")),
+    ("mpeg2+pcm", () => TestWithPcm("mpeg2_pcm", "mpeg2video", ["-c:v", "mpeg2video", "-b:v", "2M"], "320x240")),
+    ("dv+pcm", () => TestWithPcm("dv_pcm", "dvvideo", ["-c:v", "dvvideo", "-pix_fmt", "yuv420p"], "720x576")),
+    ("qtrc", () => throw new SkipException("QT atom reconstruction: no reliable expected behaviour to assert")),
+    ("nfd", () => throw new SkipException("clip splitting needs atoms inside mdat; no verifiable fixture")),
 };
-int failed = 0, total = tests.Length;
+int failed = 0, skipped = 0, total = tests.Length;
 foreach (var (name, body) in tests) Group(name, body);
 if (guiExe is null) Console.WriteLine("SKIP gui smoke (pass --gui <exe>)");
 else { total++; Group("gui smoke", TestGui); }
-Console.WriteLine($"\n{total - failed}/{total} test groups passed");
+Console.WriteLine($"\n{total - failed - skipped}/{total - skipped} test groups passed, {skipped} skipped");
 return failed == 0 ? 0 : 1;
 
 void Group(string name, Action body)
 {
     try { body(); Console.WriteLine("PASS " + name); }
+    catch (SkipException e) { skipped++; Console.WriteLine($"SKIP {name}: {e.Message}"); }
     catch (Exception e) { failed++; Console.WriteLine($"FAIL {name}: {e.Message}"); }
 }
 
@@ -129,7 +136,6 @@ void Make(string name, params string[] ffargs)
     var tmp = F("tmp_" + name); // never leave a half-written fixture behind
     var r = Exec("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", .. ffargs, tmp]);
     if (r.Code == 0) File.Move(tmp, F(name), true);
-    else if (File.Exists(Path.Combine(pyFix, name))) File.Copy(Path.Combine(pyFix, name), F(name));
     else throw new Exception($"ffmpeg {name}: {Tail(r.Err)}");
 }
 
@@ -150,7 +156,7 @@ void MakeFixtures()
 
 // ---- tests ----------------------------------------------------------------
 
-// Self-check of the harness parser; the Python test checks engine internals here.
+// Self-check of the harness MP4 parser.
 void TestParser()
 {
     Check(Video(File.ReadAllBytes(F("ref_h264.mp4"))).Count == 50, "h264 samples");
@@ -280,6 +286,167 @@ void TestCrm()
     Check(tracks.All(t => t.Handler != "soun"), "phantom audio track");
 }
 
+void TestHev1()
+{
+    Make("ref_hev1.mp4", ["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25", "-t", "2", "-c:v", "libx265", "-pix_fmt", "yuv420p",
+        "-preset", "ultrafast", "-x265-params", "log-level=error:keyint=25", "-tag:v", "hev1", "-movflags", "+faststart"]);
+    Mp4.StripMoov(F("ref_hev1.mp4"), F("damaged_hev1.mp4"));
+    TestVideo("hev1", "mp4", "hevc", "HEVC  at", 50);
+}
+
+// Runs a repair of damaged_h264 restricted by extra scan-window options; returns the recovered frame count.
+int ScanFrames(string name, params string[] window)
+{
+    var outp = F($"out_window_{name}.mp4");
+    File.Delete(outp);
+    Engine(["-i", F("damaged_h264.mp4"), "-ref", F("ref_h264.mp4"), "-o", outp, "-auto", "-v", "3", .. window]);
+    var r = Exec("ffmpeg", "-v", "error", "-i", outp, "-f", "null", "-");
+    Check(r.Code == 0, $"{name} decode: " + Tail(r.Err, 500));
+    return (int)Num(Stream_(Probe(outp), "video"), "nb_read_frames");
+}
+
+void TestScanWindow()
+{
+    // Offset of the second keyframe (sample 25) inside the damaged file.
+    byte[] rd = File.ReadAllBytes(F("ref_h264.mp4")), dd = File.ReadAllBytes(F("damaged_h264.mp4"));
+    long Mdat(byte[] d) => Mp4.Boxes(d, 0, d.Length).First(b => b.Type == "mdat").Body;
+    var cut = (Video(rd)[25].Offset - Mdat(rd) + Mdat(dd)).ToString(CultureInfo.InvariantCulture);
+
+    int n = ScanFrames("stop0", "-stop", "0");
+    Check(n == 50, $"-stop 0 must scan everything, got {n} frames");
+    n = ScanFrames("stop50", "-stop", "50");
+    Check(n is >= 1 and <= 35, $"-stop 50: expected about half, got {n} frames");
+    n = ScanFrames("stopofs", "-stopofs", cut);
+    Check(n is >= 23 and <= 26, $"-stopofs {cut}: expected ~25 frames, got {n}");
+    n = ScanFrames("startofs", "-startofs", cut);
+    Check(n is >= 23 and <= 26, $"-startofs {cut}: expected ~25 frames, got {n}");
+    n = ScanFrames("precedence", "-stop", "10", "-stopofs", dd.Length.ToString(CultureInfo.InvariantCulture));
+    Check(n == 50, $"-stopofs must override -stop, got {n} frames");
+}
+
+// Reference and damaged file are different recordings whose audio track is encoded identically.
+// Raw AAC frames are recovered by matching them against the reference audio track (the engine has
+// no standalone AAC syntax decoder, so audio that is not in the reference is not recovered).
+void TestAacRaw()
+{
+    string[] Av(string pattern, int freq) => ["-f", "lavfi", "-i", $"{pattern}=size=320x240:rate=25", "-f", "lavfi", "-i", $"sine=frequency={freq}:sample_rate=48000",
+        "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-g", "25", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
+    Make("ref_aac.mp4", Av("testsrc", 440));
+    Make("src_aac.mp4", Av("testsrc2", 440));
+    Mp4.StripMoov(F("src_aac.mp4"), F("damaged_aac.mp4"));
+    var outp = F("out_aac.mp4");
+    File.Delete(outp);
+    Has(Engine("-i", F("damaged_aac.mp4"), "-ref", F("ref_aac.mp4"), "-o", outp, "-auto", "-verout", "-v", "3"),
+        "verify output container: passed");
+    CheckVideo(outp, "h264", 50);
+    var info = Probe(outp);
+    Check(info.Any(s => s.TryGetProperty("codec_type", out var t) && t.GetString() == "audio"),
+        "no audio stream: raw AAC gap recovery not available in this engine");
+    var a = Stream_(info, "audio");
+    Check(Str(a, "codec_name") == "aac" && Num(a, "sample_rate") == 48000, a.GetRawText());
+    Check(Math.Abs(Num(a, "duration") - 2.0) < 0.3, "audio duration " + Num(a, "duration"));
+    var r = Exec("ffmpeg", "-v", "error", "-i", outp, "-map", "0:a", "-f", "null", "-");
+    var errors = r.Err.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length;
+    Check(r.Code == 0 && errors <= 5, $"audio decode exit {r.Code}, {errors} error lines: {Tail(r.Err, 500)}");
+
+    List<string> Frames(string path)
+    {
+        var d = File.ReadAllBytes(path);
+        return Mp4.Tracks(d).First(t => t.Handler == "soun").Samples.Select(s => Convert.ToHexString(d, (int)s.Offset, s.Size)).ToList();
+    }
+    var got = Frames(outp).ToHashSet();
+    var want = Frames(F("src_aac.mp4"));
+    Console.WriteLine($"  info: {want.Count(got.Contains)}/{want.Count} AAC frames recovered byte-exact");
+}
+
+// -sim writes the reference sample table, so any payload difference comes from the corrupted reads.
+void TestSimCorr()
+{
+    var src = F("ref_h264.mp4");
+    var before = File.ReadAllBytes(src);
+    (List<string> Log, byte[] Out) Run(int seed)
+    {
+        var outp = F("out_simcorr.mp4");
+        File.Delete(outp);
+        var log = Engine("-i", src, "-ref", src, "-o", outp, "-sim", "-simcorr", seed.ToString(CultureInfo.InvariantCulture), "-corrlvl", "10", "-v", "3");
+        var lines = log.Split('\n').Select(l => l.TrimEnd('\r')).Where(l => l.Contains("simcorr ")).ToList();
+        Check(lines.Any(l => l.Contains("simcorr enabled")) && lines.Any(l => l.Contains("simcorr block")),
+            "simcorr not supported: no 'simcorr enabled'/'simcorr block' log lines");
+        var d = File.ReadAllBytes(outp);
+        return (lines, Video(d).SelectMany(s => d.AsSpan((int)s.Offset, s.Size).ToArray()).ToArray());
+    }
+    var a = Run(1234);
+    var b = Run(1234);
+    var c = Run(99);
+    Check(a.Log.SequenceEqual(b.Log) && a.Out.SequenceEqual(b.Out), "same seed gave different log or output");
+    Check(!a.Log.SequenceEqual(c.Log), "different seed gave the same block list");
+    var clean = Video(before).SelectMany(s => before.AsSpan((int)s.Offset, s.Size).ToArray()).ToArray();
+    Check(!a.Out.SequenceEqual(clean), "output identical to the clean payload: corruption not applied");
+    Check(File.ReadAllBytes(src).SequenceEqual(before), "input file modified on disk");
+}
+
+// Rebuilds the mdat so that every gap between video runs holds two consecutive reference audio chunks.
+void TestPcmMultiChunk()
+{
+    Make("ref_pcm2.mov", ["-f", "lavfi", "-i", "testsrc=size=160x120:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+        "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-c:a", "pcm_s16le", "-f", "mov"]);
+    var d = File.ReadAllBytes(F("ref_pcm2.mov"));
+    var video = Video(d);
+    var chunks = new List<(long Start, long End)>(); // contiguous audio samples = one chunk
+    foreach (var s in Mp4.Tracks(d).First(t => t.Handler == "soun").Samples)
+        if (chunks.Count > 0 && chunks[^1].End == s.Offset) chunks[^1] = (chunks[^1].Start, s.Offset + s.Size);
+        else chunks.Add((s.Offset, s.Offset + s.Size));
+    int gaps = chunks.Count / 2;
+    if (gaps < 1 || video.Count <= gaps) throw new SkipException($"ffmpeg layout unusable: {chunks.Count} audio chunks, {video.Count} video samples");
+    var pairs = chunks.Take(gaps * 2).ToList();
+
+    var mdat = new MemoryStream();
+    for (int g = 0; g <= gaps; g++)
+    {
+        for (int i = video.Count * g / (gaps + 1); i < video.Count * (g + 1) / (gaps + 1); i++)
+            mdat.Write(d, (int)video[i].Offset, video[i].Size);
+        if (g < gaps)
+            foreach (var c in pairs.GetRange(g * 2, 2)) mdat.Write(d, (int)c.Start, (int)(c.End - c.Start));
+    }
+    using (var f = File.Create(F("damaged_pcm2.mov")))
+    {
+        var ftyp = Mp4.Boxes(d, 0, d.Length).First(b => b.Type == "ftyp");
+        f.Write(d, ftyp.Start, ftyp.End - ftyp.Start);
+        WriteBE(f, (uint)(mdat.Length + 8));
+        f.Write("mdat"u8);
+        mdat.WriteTo(f);
+    }
+    var outp = F("out_pcm2.mov");
+    File.Delete(outp);
+    Has(Engine("-i", F("damaged_pcm2.mov"), "-ref", F("ref_pcm2.mov"), "-o", outp, "-auto", "-verout", "-v", "3"),
+        "verify output container: passed");
+    CheckVideo(outp, "h264", video.Count);
+    var od = File.ReadAllBytes(outp);
+    var got = Mp4.Tracks(od).First(t => t.Handler == "soun").Samples.SelectMany(s => od.AsSpan((int)s.Offset, s.Size).ToArray()).ToArray();
+    var want = pairs.SelectMany(c => d.AsSpan((int)c.Start, (int)(c.End - c.Start)).ToArray()).ToArray();
+    Check(got.SequenceEqual(want), $"audio bytes {got.Length}, expected {want.Length} ({gaps} gaps of two chunks)");
+}
+
+void TestWithPcm(string name, string codec, string[] vargs, string size)
+{
+    try
+    {
+        Make($"ref_{name}.mov", ["-f", "lavfi", "-i", $"testsrc=size={size}:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "1", .. vargs, "-c:a", "pcm_s16le", "-ac", "2", "-f", "mov"]);
+    }
+    catch (Exception e) { throw new SkipException("ffmpeg cannot create fixture: " + Tail(e.Message, 300)); }
+    Mp4.StripMoov(F($"ref_{name}.mov"), F($"damaged_{name}.mov"));
+    var outp = F($"out_{name}.mov");
+    File.Delete(outp);
+    Has(Engine("-i", F($"damaged_{name}.mov"), "-ref", F($"ref_{name}.mov"), "-o", outp, "-auto", "-verout", "-v", "3"),
+        "verify output container: passed");
+    CheckVideo(outp, codec, 25);
+    var info = Probe(outp);
+    Check(info.Any(s => s.TryGetProperty("codec_type", out var t) && t.GetString() == "audio"), "no audio stream");
+    var a = Stream_(info, "audio");
+    Check(Str(a, "codec_name") == "pcm_s16le" && Num(a, "channels") == 2 && Math.Abs(Num(a, "duration") - 1.0) < 0.1, a.GetRawText());
+}
+
 // The GUI has no --smoke switch in its contract: alive after 3 s counts as started.
 void TestGui()
 {
@@ -288,3 +455,5 @@ void TestGui()
     if (!exited) p.Kill(true);
     Check(!exited, $"GUI exited early, code {(exited ? p.ExitCode : 0)}");
 }
+
+sealed class SkipException(string message) : Exception(message);

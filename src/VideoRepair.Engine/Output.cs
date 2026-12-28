@@ -13,8 +13,9 @@ internal sealed partial class Engine
             log.Log(Level.Info, "nothing to dump");
             return true;
         }
-        string outPath = opts.Str("o"), videoPath = opts.Str("ov"), audioPath = opts.Str("oa");
-        foreach (string p in new[] { outPath, videoPath, audioPath })
+        string videoPath = opts.Str("ov"), audioPath = opts.Str("oa");
+        var clips = Clips();
+        foreach (string p in clips.Select(c => c.Path).Append(videoPath).Append(audioPath))
         {
             if (!SamePath(p, _inputPath) && !SamePath(p, _refPath)) continue;
             log.Log(Level.Error, $"QTCreate: cannot create file {p}: output would overwrite the input or the reference");
@@ -23,22 +24,30 @@ internal sealed partial class Engine
 
         FileStream? rawVideo = null, rawAudio = null;
         Mp4StreamWriter? writer = null;
+        string outPath = "";
         bool complete = false;
+        _writeTotal = _samples.Sum(s => s.Size);
         try
         {
             if (videoPath != "" && (rawVideo = Open("cannot open raw video output", videoPath, CreateRaw)) is null) return false;
             if (audioPath != "" && (rawAudio = Open("cannot open raw audio output", audioPath, CreateRaw)) is null) return false;
-            var tracks = MakeTracks();
+            if (rawVideo is not null && _videoCodec is "avc1" or "hvc1" && _samples.Exists(s => s.IsVideo)) WriteParameterSets(rawVideo);
             uint timescale = _ref.MovieTimescale != 0 ? _ref.MovieTimescale : 1000;
-            if (outPath != "" && (writer = Open("QTCreate: cannot create file", outPath, p => new Mp4StreamWriter(p, timescale, _ref.Ftyp, tracks))) is null) return false;
+            foreach (var (path, samples) in clips)
+            {
+                if (path != clips[0].Path) log.Log(Level.Info, $"next clip: {path}");
+                var tracks = MakeTracks(samples);
+                (writer, outPath, complete) = (null, path, false);
+                if (path != "" && (writer = Open("QTCreate: cannot create file", path, p => new Mp4StreamWriter(p, timescale, _ref.Ftyp, tracks))) is null) return false;
 
-            CopySamples(tracks, writer, rawVideo, rawAudio);
-            writer?.Complete();
-            // Closed here so that a failed final flush is reported.
-            writer?.Dispose();
+                CopySamples(samples, tracks, writer, rawVideo, rawAudio);
+                writer?.Complete();
+                // Closed here so that a failed final flush is reported.
+                writer?.Dispose();
+                complete = true;
+            }
             rawVideo?.Dispose();
             rawAudio?.Dispose();
-            complete = true;
             log.Log(Level.Info, "dump completed");
             return true;
         }
@@ -63,6 +72,25 @@ internal sealed partial class Engine
         }
     }
 
+    /// <summary>Samples of every output file. Without -nfd there is one; later clips get _2, _3... before the extension.</summary>
+    private List<(string Path, List<SampleRec> Samples)> Clips()
+    {
+        string path = opts.Str("o");
+        var clips = new List<(string, List<SampleRec>)>();
+        int start = 0;
+        foreach (int end in _clipStarts.Append(_samples.Count))
+        {
+            if (end <= start || end > _samples.Count) continue;
+            string name = path == "" || clips.Count == 0 ? path
+                : Path.Combine(Path.GetDirectoryName(path) ?? "", $"{Path.GetFileNameWithoutExtension(path)}_{clips.Count + 1}{Path.GetExtension(path)}");
+            clips.Add((name, _clipStarts.Count == 0 ? _samples : _samples.GetRange(start, end - start)));
+            start = end;
+        }
+        return clips;
+    }
+
+    private long _writeTotal, _written;
+
     private static FileStream CreateRaw(string path) =>
         new(path, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20, FileOptions.SequentialScan);
 
@@ -80,17 +108,19 @@ internal sealed partial class Engine
     }
 
     /// <summary>Output tracks: the video track first when present, then the audio tracks.</summary>
-    private List<OutTrack> MakeTracks()
+    private List<OutTrack> MakeTracks(List<SampleRec> samples)
     {
         var tracks = new List<OutTrack>();
-        if (_videoCount > 0)
+        int videoCount = samples.Count(s => s.IsVideo);
+        if (videoCount > 0)
         {
             var v = _ref.Video;
             bool avc = _videoCodec == "avc1", hevc = _videoCodec == "hvc1";
             tracks.Add(new OutTrack
             {
                 IsVideo = true,
-                Fourcc = avc || hevc || _refVideoFourcc == "" ? _videoCodec : _refVideoFourcc,
+                // hev1 keeps its name: it allows the in-band parameter sets that such samples may contain.
+                Fourcc = avc || (hevc && _refVideoFourcc != "hev1") || _refVideoFourcc == "" ? _videoCodec : _refVideoFourcc,
                 Timescale = _videoTimescale,
                 Width = _width != 0 ? _width : 640,
                 Height = _height != 0 ? _height : 480,
@@ -99,15 +129,16 @@ internal sealed partial class Engine
                 Colr = v?.Colr ?? [],
                 Esds = v?.Esds ?? [],
                 Matrix = v?.Matrix ?? [],
-                Stts = v is not null && v.Stts.Sum(s => (long)s.Count) == _videoCount ? v.Stts : null,
+                Stts = v is not null && v.Stts.Sum(s => (long)s.Count) == videoCount ? v.Stts : null,
             });
         }
-        if (_samples.Count > _videoCount)
+        if (samples.Count > videoCount)
         {
-            var a = _ref.Audio.FirstOrDefault();
-            int count = Math.Max(Math.Max(1, _audioTracks), _samples.Max(s => s.Track) + 1);
+            int count = Math.Max(Math.Max(1, _audioTracks), samples.Max(s => s.Track) + 1);
             for (int i = 0; i < count; i++)
             {
+                var a = i < _ref.Audio.Count ? _ref.Audio[i] : _ref.Audio.FirstOrDefault();
+                if (a?.Fourcc != _audioCodec) a = null; // -af: the codec data of another format does not apply
                 tracks.Add(new OutTrack
                 {
                     IsVideo = false,
@@ -126,19 +157,17 @@ internal sealed partial class Engine
         return tracks;
     }
 
-    private void CopySamples(List<OutTrack> tracks, Mp4StreamWriter? writer, FileStream? rawVideo, FileStream? rawAudio)
+    private void CopySamples(List<SampleRec> samples, List<OutTrack> tracks, Mp4StreamWriter? writer, FileStream? rawVideo, FileStream? rawAudio)
     {
         bool annexB = _videoCodec is "avc1" or "hvc1";
-        if (rawVideo is not null && annexB && _videoCount > 0) WriteParameterSets(rawVideo);
-
-        int firstAudio = _videoCount > 0 ? 1 : 0, audioCount = tracks.Count - firstAudio;
-        long frame = Math.Max(1, (long)(_bits / 8) * _channels);
-        bool pcm = _audioCodec is "sowt" or "twos" or "lpcm" or "in24" or "raw ";
+        int firstAudio = tracks[0].IsVideo ? 1 : 0, audioCount = tracks.Count - firstAudio;
+        long frame = PcmFrame;
+        bool pcm = IsPcm;
         // stsz entries are 32-bit, so an oversized PCM run is stored as several samples.
         long maxPiece = Math.Max(1, (1L << 30) / frame) * frame;
 
-        long total = _samples.Sum(s => s.Size), done = 0, lastLog = Stopwatch.GetTimestamp();
-        foreach (var s in _samples)
+        long total = _writeTotal, lastLog = Stopwatch.GetTimestamp();
+        foreach (var s in samples)
         {
             ct.ThrowIfCancellationRequested();
             if (s.IsVideo)
@@ -157,11 +186,11 @@ internal sealed partial class Engine
                     writer?.EndSample(track, (uint)n, _audioCodec == "mp4a" ? 1024 : pcm ? (uint)Math.Max(1, n / frame) : 1, 0);
                 }
             }
-            done += s.Size;
-            Progress(50 + 50.0 * done / total);
+            _written += s.Size;
+            Progress(50 + 50.0 * _written / total);
             if (Stopwatch.GetElapsedTime(lastLog).TotalSeconds < 1) continue;
             lastLog = Stopwatch.GetTimestamp();
-            log.Log(Level.Debug, $"progress ofs={done,12} - {done * 100.0 / total:F1}%");
+            log.Log(Level.Debug, $"progress ofs={_written,12} - {_written * 100.0 / total:F1}%");
         }
     }
 
@@ -248,12 +277,13 @@ internal sealed partial class Engine
 
     private void VerifyOutput()
     {
-        string path = opts.Str("o");
-        if (path == "")
-        {
-            log.Log(Level.Info, "verify output container: skipped (no output file)");
-            return;
-        }
+        if (opts.Str("o") == "") log.Log(Level.Info, "verify output container: skipped (no output file)");
+        else if (_samples.Count == 0) VerifyOutput(opts.Str("o"));
+        else foreach (var (path, _) in Clips()) VerifyOutput(path);
+    }
+
+    private void VerifyOutput(string path)
+    {
         RefFile o;
         try
         {

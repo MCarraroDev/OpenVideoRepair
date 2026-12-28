@@ -9,8 +9,19 @@ internal sealed class FileWindow(SafeFileHandle handle, long size, int capacity,
     private readonly byte[] _buf = ArrayPool<byte>.Shared.Rent(capacity);
     private long _start;
     private int _len;
+    private SimCorruption? _overlay;
 
     public long Size => size;
+
+    /// <summary>Simulated damage applied to everything read from now on; the file itself is not touched.</summary>
+    public SimCorruption? Overlay
+    {
+        set
+        {
+            _overlay = value;
+            _len = 0; // drop bytes that were read without it
+        }
+    }
 
     public bool Has(long ofs, int n) => ofs >= _start && ofs + n <= _start + _len;
 
@@ -50,6 +61,7 @@ internal sealed class FileWindow(SafeFileHandle handle, long size, int capacity,
             if (n == 0) break;
             _len += n;
         }
+        _overlay?.Apply(ofs, _buf.AsSpan(0, _len));
     }
 
     public void Dispose() => ArrayPool<byte>.Shared.Return(_buf);

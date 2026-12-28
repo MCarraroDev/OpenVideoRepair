@@ -11,6 +11,12 @@ internal sealed record AvcConfig(byte[] Raw, int LengthSize, byte[]? Sps, byte[]
 
 internal sealed record HvcConfig(byte[] Raw, int LengthSize, List<byte[]> Nalus);
 
+/// <summary>Bytes between two video chunks: an audio chunk of one track, or anything else when Track is -1.</summary>
+internal readonly record struct GapChunk(long Size, int Track);
+
+/// <summary>Consecutive entries of <see cref="RefFile.Gaps"/> that no video chunk interrupts.</summary>
+internal readonly record struct GapRun(int First, int Count, long Total);
+
 internal sealed class RefTrack
 {
     public string Handler = "";
@@ -95,8 +101,15 @@ internal sealed class RefFile
     // metrics used by the scanners
     public long VMin, VMax;
     public long AudioChunkMax, AudioPerChunk;
-    public long VideoStopGap;
-    public long[] AudioChunkSizes = [];
+    /// <summary>Everything the reference stores between its video chunks, in file order.</summary>
+    public List<GapChunk> Gaps = [];
+    public List<GapRun> GapRuns = [];
+    /// <summary>One run of every distinct length, most frequent first.</summary>
+    public GapRun[] GapKinds = [];
+    /// <summary>Gap bytes that follow each video sample.</summary>
+    public long[] GapAfter = [];
+    /// <summary>GapAfter repeats every GapPeriod samples from GapPeriodStart on; 0 when it does not repeat.</summary>
+    public int GapPeriod, GapPeriodStart;
     public string Fingerprint = "";
 
     public bool Ok => Video is not null || Audio.Count > 0;
@@ -251,9 +264,15 @@ internal static class Mp4Reader
 
         ParseStsd(BoxIter.Find(stbl, "stsd"u8), tr);
         tr.Stts = Pairs(BoxIter.Find(stbl, "stts"u8));
-        tr.Ctts = Pairs(BoxIter.Find(stbl, "ctts"u8));
+        ParseTables(tr, BoxIter.Find(stbl, "ctts"u8), BoxIter.Find(stbl, "stsz"u8), BoxIter.Find(stbl, "stsc"u8),
+            BoxIter.Find(stbl, "stco"u8), BoxIter.Find(stbl, "co64"u8));
+        return tr;
+    }
 
-        var stsz = BoxIter.Find(stbl, "stsz"u8);
+    /// <summary>Fills the sample layout of a track from the payloads of its table boxes.</summary>
+    public static void ParseTables(RefTrack tr, ReadOnlySpan<byte> ctts, ReadOnlySpan<byte> stsz, ReadOnlySpan<byte> stsc, ReadOnlySpan<byte> stco, ReadOnlySpan<byte> co64)
+    {
+        tr.Ctts = Pairs(ctts);
         if (stsz.Length >= 12)
         {
             tr.FixedSize = stsz.U32(4);
@@ -261,8 +280,6 @@ internal static class Mp4Reader
             if (tr.FixedSize == 0) tr.SampleSizes = Table32(stsz[12..], tr.SampleCount);
         }
 
-        var co64 = BoxIter.Find(stbl, "co64"u8);
-        var stco = BoxIter.Find(stbl, "stco"u8);
         if (co64.Length >= 8)
         {
             tr.ChunkOffsets = new long[Math.Min(co64.U32(4), (co64.Length - 8) / 8)];
@@ -270,7 +287,6 @@ internal static class Mp4Reader
         }
         else if (stco.Length >= 8) tr.ChunkOffsets = Array.ConvertAll(Table32(stco[8..], stco.U32(4)), v => (long)v);
 
-        var stsc = BoxIter.Find(stbl, "stsc"u8);
         tr.ChunkSpc = new uint[tr.ChunkOffsets.Length];
         if (stsc.Length >= 8)
         {
@@ -282,7 +298,6 @@ internal static class Mp4Reader
                 for (long c = first; c < next && c <= tr.ChunkSpc.Length; c++) tr.ChunkSpc[c - 1] = stsc.U32(12 + i * 12);
             }
         }
-        return tr;
     }
 
     private static uint[] Table32(ReadOnlySpan<byte> data, uint count)
@@ -409,27 +424,64 @@ internal static class Mp4Reader
         }
         if (r.Audio.Count > 0)
         {
-            r.AudioChunkSizes = r.Audio[0].ChunkSizes().ToArray();
             r.AudioChunkMax = r.Audio.SelectMany(a => a.ChunkSizes()).DefaultIfEmpty().Max();
             if (r.AudioChunkMax == 0) r.AudioChunkMax = 0x177C8;
             r.AudioPerChunk = r.Audio.Max(a => a.ChunkSpc.LastOrDefault());
         }
 
-        var chunks = new List<(long Start, long End, bool Video)>();
+        ComputeGaps(r);
+        r.Fingerprint = $"&vcls=&vcod={v?.Fourcc}&acod={r.Audio.FirstOrDefault()?.Fourcc}&vdim={v?.Width ?? 0}x{v?.Height ?? 0}"
+            + $"&esd=&avcc={v?.Avcc?.Raw.Length > 0}&hvcc={v?.Hvcc?.Raw.Length > 0}";
+    }
+
+    private static void ComputeGaps(RefFile r)
+    {
+        const int MaxHole = 1 << 20; // larger holes are other boxes, not padding between chunks
+        var chunks = new List<(long Start, long Size, int Track, bool Video, uint Samples)>();
         foreach (var tr in r.Tracks)
         {
             int i = 0;
             foreach (long size in tr.ChunkSizes())
             {
-                long start = tr.ChunkOffsets[i++];
-                if (size > 0) chunks.Add((start, start + size, tr.IsVideo));
+                if (size > 0) chunks.Add((tr.ChunkOffsets[i], size, r.Audio.IndexOf(tr), tr.IsVideo, tr == r.Video ? tr.ChunkSpc[i] : 0));
+                i++;
             }
         }
         chunks.Sort();
-        for (int i = 0; i + 1 < chunks.Count && r.VideoStopGap == 0; i++)
-            if (chunks[i].Video) r.VideoStopGap = Math.Max(0, chunks[i + 1].Start - chunks[i].End);
 
-        r.Fingerprint = $"&vcls=&vcod={v?.Fourcc}&acod={r.Audio.FirstOrDefault()?.Fourcc}&vdim={v?.Width ?? 0}x{v?.Height ?? 0}"
-            + $"&esd=&avcc={v?.Avcc?.Raw.Length > 0}&hvcc={v?.Hvcc?.Raw.Length > 0}";
+        r.GapAfter = new long[r.VideoSamples.Length];
+        long seen = 0, prevEnd = -1;
+        int first = 0;
+        foreach (var c in chunks)
+        {
+            if (prevEnd >= 0 && c.Start - prevEnd is > 0 and < MaxHole and var hole) r.Gaps.Add(new GapChunk(hole, -1));
+            if (c.Video)
+            {
+                CloseRun();
+                seen += c.Samples;
+            }
+            else r.Gaps.Add(new GapChunk(c.Size, c.Track));
+            prevEnd = c.Start + c.Size;
+        }
+        CloseRun();
+        r.GapKinds = r.GapRuns.GroupBy(g => g.Total).OrderByDescending(g => g.Count()).Select(g => g.First()).ToArray();
+
+        // The start and the end of a file are often interleaved irregularly, so they do not take part.
+        int from = r.GapAfter.Length / 4, to = r.GapAfter.Length - Math.Max(2, r.GapAfter.Length / 8);
+        for (int p = 1; p <= Math.Min((to - from) / 2, 2000) && r.GapPeriod == 0; p++)
+        {
+            int i = from + p;
+            while (i < to && r.GapAfter[i] == r.GapAfter[i - p]) i++;
+            if (i >= to) (r.GapPeriod, r.GapPeriodStart) = (p, from);
+        }
+
+        void CloseRun()
+        {
+            if (r.Gaps.Count == first) return;
+            var run = new GapRun(first, r.Gaps.Count - first, r.Gaps.Skip(first).Sum(g => g.Size));
+            r.GapRuns.Add(run);
+            if (seen > 0 && seen <= r.GapAfter.Length) r.GapAfter[seen - 1] = run.Total;
+            first = r.Gaps.Count;
+        }
     }
 }
